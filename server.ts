@@ -442,9 +442,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       for (const m of earlier) pushedUnacked.delete(m.id);
       res.content.push({
         type: "text" as const,
-        text: `\n--- also delivered: ${earlier.length} peer message(s) pushed into this session earlier (repeated so a skipped push cannot lose one) ---\n\n` +
-          earlier.map(fmtMessage).join("\n\n---\n\n"),
+        text: "also delivered:\n" + earlier.map((m) => `#${m.id} ${fmtMessage(m)}`).join("\n"),
       });
+      log(`Acked ${earlier.length} pushed message(s) on ${name}; ${pushedUnacked.size} still unacked`);
     } catch {
       // keep them unacked: the next tool call or check_messages delivers them
     }
