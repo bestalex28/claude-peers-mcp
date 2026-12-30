@@ -10,6 +10,9 @@ export interface Peer {
   summary: string;
   registered_at: string; // ISO timestamp
   last_seen: string; // ISO timestamp
+  // Remote peers (another machine reaching this broker through a forwarded port) carry their host name.
+  // null = a peer on the broker's own machine (liveness by pid, as before).
+  host?: string | null;
 }
 
 export interface Message {
@@ -29,6 +32,8 @@ export interface RegisterRequest {
   git_root: string | null;
   tty: string | null;
   summary: string;
+  // Set by a peer on ANOTHER machine (env CLAUDE_PEERS_HOST): its pid means nothing to the broker's kill(pid, 0).
+  host?: string | null;
 }
 
 export interface RegisterResponse {
@@ -37,6 +42,12 @@ export interface RegisterResponse {
 
 export interface HeartbeatRequest {
   id: PeerId;
+}
+
+export interface HeartbeatResponse {
+  ok: boolean;
+  // false = the broker has no row for this id any more (a remote peer reaped after a link gap): register again.
+  known?: boolean;
 }
 
 export interface SetSummaryRequest {

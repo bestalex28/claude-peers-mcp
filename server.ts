@@ -23,6 +23,7 @@ import type {
   PeerId,
   Peer,
   RegisterResponse,
+  HeartbeatResponse,
   PollMessagesResponse,
   Message,
 } from "./shared/types.ts";
@@ -40,6 +41,12 @@ const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
 const POLL_INTERVAL_MS = 1000;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const BROKER_SCRIPT = new URL("./broker.ts", import.meta.url).pathname;
+// A peer on ANOTHER machine reaches the broker through a forwarded port. There it must never start a private
+// broker of its own (it would sit alone on it, silently): CLAUDE_PEERS_NO_SPAWN=1 waits for the real one, then
+// fails loud. CLAUDE_PEERS_HOST names that machine so the broker judges it by heartbeat, not by its pid.
+const NO_SPAWN = process.env.CLAUDE_PEERS_NO_SPAWN === "1";
+const NO_SPAWN_WAIT_S = parseInt(process.env.CLAUDE_PEERS_NO_SPAWN_WAIT_S ?? "30", 10);
+const MY_HOST = process.env.CLAUDE_PEERS_HOST || null;
 
 // --- Broker communication ---
 
@@ -69,6 +76,18 @@ async function ensureBroker(): Promise<void> {
   if (await isBrokerAlive()) {
     log("Broker already running");
     return;
+  }
+
+  if (NO_SPAWN) {
+    log(`Broker not answering on ${BROKER_URL}; CLAUDE_PEERS_NO_SPAWN=1 = waiting up to ${NO_SPAWN_WAIT_S} s, never a private broker`);
+    for (let i = 0; i < NO_SPAWN_WAIT_S; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      if (await isBrokerAlive()) {
+        log("Broker reachable");
+        return;
+      }
+    }
+    throw new Error(`broker not reachable at ${BROKER_URL} after ${NO_SPAWN_WAIT_S} s (link down?) and CLAUDE_PEERS_NO_SPAWN=1: refusing to start a private broker`);
   }
 
   log("Starting broker daemon...");
@@ -139,6 +158,7 @@ function getTty(): string | null {
 let myId: PeerId | null = null;
 let myCwd = process.cwd();
 let myGitRoot: string | null = null;
+let mySummary = ""; // kept so a re-registration carries the latest summary
 
 // --- MCP Server ---
 
@@ -268,6 +288,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
             `CWD: ${p.cwd}`,
           ];
           if (p.git_root) parts.push(`Repo: ${p.git_root}`);
+          if (p.host) parts.push(`Host: ${p.host}`);
           if (p.tty) parts.push(`TTY: ${p.tty}`);
           if (p.summary) parts.push(`Summary: ${p.summary}`);
           parts.push(`Last seen: ${p.last_seen}`);
@@ -341,6 +362,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
       try {
         await brokerFetch("/set-summary", { id: myId, summary });
+        mySummary = summary;
         return {
           content: [{ type: "text" as const, text: `Summary updated: "${summary}"` }],
         };
@@ -511,16 +533,21 @@ async function main() {
   // Wait briefly for summary, but don't block startup
   await Promise.race([summaryPromise, new Promise((r) => setTimeout(r, 3000))]);
 
-  // 4. Register with broker
-  const reg = await brokerFetch<RegisterResponse>("/register", {
-    pid: process.pid,
-    cwd: myCwd,
-    git_root: myGitRoot,
-    tty,
-    summary: initialSummary,
-  });
-  myId = reg.id;
-  log(`Registered as peer ${myId}`);
+  // 4. Register with broker (again later if the broker forgets us, e.g. a remote peer reaped after a link gap)
+  mySummary = initialSummary;
+  const registerSelf = async () => {
+    const reg = await brokerFetch<RegisterResponse>("/register", {
+      pid: process.pid,
+      cwd: myCwd,
+      git_root: myGitRoot,
+      tty,
+      summary: mySummary,
+      host: MY_HOST,
+    });
+    myId = reg.id;
+    log(`Registered as peer ${myId}${MY_HOST ? ` (host ${MY_HOST})` : ""}`);
+  };
+  await registerSelf();
 
   // If summary generation is still running, update it when done
   if (!initialSummary) {
@@ -528,6 +555,7 @@ async function main() {
       if (initialSummary && myId) {
         try {
           await brokerFetch("/set-summary", { id: myId, summary: initialSummary });
+          if (!mySummary) mySummary = initialSummary;
           log(`Late auto-summary applied: ${initialSummary}`);
         } catch {
           // Non-critical
@@ -548,9 +576,13 @@ async function main() {
   const heartbeatTimer = setInterval(async () => {
     if (myId) {
       try {
-        await brokerFetch("/heartbeat", { id: myId });
+        const hb = await brokerFetch<HeartbeatResponse>("/heartbeat", { id: myId });
+        if (hb.known === false) {
+          log(`Broker no longer knows peer ${myId}: registering again`);
+          await registerSelf();
+        }
       } catch {
-        // Non-critical
+        // Non-critical (broker or link down: the next beat retries)
       }
     }
   }, HEARTBEAT_INTERVAL_MS);

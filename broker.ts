@@ -14,6 +14,7 @@ import type {
   RegisterRequest,
   RegisterResponse,
   HeartbeatRequest,
+  HeartbeatResponse,
   SetSummaryRequest,
   ListPeersRequest,
   SendMessageRequest,
@@ -23,9 +24,16 @@ import type {
   Message,
 } from "./shared/types.ts";
 import { loadOrCreateToken, tokenOk, TOKEN_HEADER } from "./shared/auth.ts";
+import { hostname } from "node:os";
 
 const PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
 const DB_PATH = process.env.CLAUDE_PEERS_DB ?? `${process.env.HOME}/.claude-peers.db`;
+
+// Remote peers (another machine reaching this broker through a forwarded port) register with a host name.
+// Their pid means nothing here: kill(pid, 0) would reap them within 30 s, or keep a dead one alive when the
+// number collides with a local process. Their liveness = heartbeat age instead (heartbeat every 15 s).
+const LOCAL_HOST = hostname();
+const REMOTE_STALE_MS = parseInt(process.env.CLAUDE_PEERS_REMOTE_STALE_S ?? "120", 10) * 1000;
 
 // --- Database setup ---
 
@@ -59,15 +67,37 @@ db.run(`
   )
 `);
 
-// Clean up stale peers (PIDs that no longer exist) on startup
+// Older databases have no host column: add it (NULL = a local peer, the old behaviour).
+if (!(db.query("PRAGMA table_info(peers)").all() as { name: string }[]).some((c) => c.name === "host")) {
+  db.run("ALTER TABLE peers ADD COLUMN host TEXT");
+}
+
+/** A local host name (or none) is stored as NULL, so local rows look exactly like before. */
+function normHost(host: string | null | undefined): string | null {
+  return host && host !== LOCAL_HOST ? host : null;
+}
+
+/** Local peer: its process exists (signal 0 checks, never kills). Remote peer: a heartbeat within REMOTE_STALE_MS. */
+function peerAlive(p: { pid: number; host?: string | null; last_seen: string }): boolean {
+  if (p.host) {
+    const seen = Date.parse(p.last_seen);
+    return Number.isFinite(seen) && Date.now() - seen <= REMOTE_STALE_MS;
+  }
+  try {
+    process.kill(p.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Clean up stale peers (dead local PIDs, silent remote peers) on startup
 function cleanStalePeers() {
-  const peers = db.query("SELECT id, pid FROM peers").all() as { id: string; pid: number }[];
+  const peers = db.query("SELECT id, pid, host, last_seen FROM peers").all() as {
+    id: string; pid: number; host: string | null; last_seen: string;
+  }[];
   for (const peer of peers) {
-    try {
-      // Check if process is still alive (signal 0 doesn't kill, just checks)
-      process.kill(peer.pid, 0);
-    } catch {
-      // Process doesn't exist, remove it
+    if (!peerAlive(peer)) {
       db.run("DELETE FROM peers WHERE id = ?", [peer.id]);
       db.run("DELETE FROM messages WHERE to_id = ? AND delivered = 0", [peer.id]);
     }
@@ -82,8 +112,8 @@ setInterval(cleanStalePeers, 30_000);
 // --- Prepared statements ---
 
 const insertPeer = db.prepare(`
-  INSERT INTO peers (id, pid, cwd, git_root, tty, summary, registered_at, last_seen)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO peers (id, pid, cwd, git_root, tty, summary, registered_at, last_seen, host)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
 const updateLastSeen = db.prepare(`
@@ -140,18 +170,22 @@ function handleRegister(body: RegisterRequest): RegisterResponse {
   const id = generateId();
   const now = new Date().toISOString();
 
-  // Remove any existing registration for this PID (re-registration)
-  const existing = db.query("SELECT id FROM peers WHERE pid = ?").get(body.pid) as { id: string } | null;
+  const host = normHost(body.host);
+
+  // Remove any existing registration for this PID on the SAME host (re-registration);
+  // a remote pid never replaces a local peer that happens to have the same number.
+  const existing = db.query("SELECT id FROM peers WHERE pid = ? AND host IS ?").get(body.pid, host) as { id: string } | null;
   if (existing) {
     deletePeer.run(existing.id);
   }
 
-  insertPeer.run(id, body.pid, body.cwd, body.git_root, body.tty, body.summary, now, now);
+  insertPeer.run(id, body.pid, body.cwd, body.git_root, body.tty, body.summary, now, now, host);
   return { id };
 }
 
-function handleHeartbeat(body: HeartbeatRequest): void {
-  updateLastSeen.run(new Date().toISOString(), body.id);
+function handleHeartbeat(body: HeartbeatRequest): HeartbeatResponse {
+  const r = updateLastSeen.run(new Date().toISOString(), body.id);
+  return { ok: true, known: r.changes > 0 };
 }
 
 function handleSetSummary(body: SetSummaryRequest): void {
@@ -185,16 +219,11 @@ function handleListPeers(body: ListPeersRequest): Peer[] {
     peers = peers.filter((p) => p.id !== body.exclude_id);
   }
 
-  // Verify each peer's process is still alive
+  // Verify each peer is still alive (local: its process; remote: its heartbeat age)
   return peers.filter((p) => {
-    try {
-      process.kill(p.pid, 0);
-      return true;
-    } catch {
-      // Clean up dead peer
-      deletePeer.run(p.id);
-      return false;
-    }
+    if (peerAlive(p)) return true;
+    deletePeer.run(p.id); // Clean up dead peer
+    return false;
   });
 }
 
@@ -257,8 +286,7 @@ Bun.serve({
         case "/register":
           return Response.json(handleRegister(body as RegisterRequest));
         case "/heartbeat":
-          handleHeartbeat(body as HeartbeatRequest);
-          return Response.json({ ok: true });
+          return Response.json(handleHeartbeat(body as HeartbeatRequest));
         case "/set-summary":
           handleSetSummary(body as SetSummaryRequest);
           return Response.json({ ok: true });
