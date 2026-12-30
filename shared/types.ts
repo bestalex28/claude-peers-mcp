@@ -71,6 +71,13 @@ export interface SendMessageRequest {
 
 export interface PollMessagesRequest {
   id: PeerId;
+  // true = read only; the server acks with /ack-messages once the session has seen them (never lost to a skipped push)
+  peek?: boolean;
+}
+
+export interface AckMessagesRequest {
+  id: PeerId;
+  ids: number[];
 }
 
 export interface PollMessagesResponse {

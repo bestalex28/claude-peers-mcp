@@ -256,9 +256,17 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: TOOLS,
 }));
 
-mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
-  const { name, arguments: args } = req.params;
+// ACK-ON-CALL (2026-12-30): a channel push can be dropped by Claude Code without any error (feature off, an old client, a
+// /clear): the old loop marked every polled message delivered at once = such a message was gone. Now the poll only PEEKS;
+// a pushed message stays unacked until the session's next peers tool call, whose result repeats it ('also delivered')
+// and then acks it; check_messages returns every unacked message (pushed or not) and acks them. Never lost, at most shown twice.
+const pushedUnacked = new Map<number, Message>();
 
+function fmtMessage(m: Message): string {
+  return `From ${m.from_id} (${m.sent_at}):\n${m.text}`;
+}
+
+async function callTool(name: string, args: unknown): Promise<any> {
   switch (name) {
     case "list_peers": {
       const scope = (args as { scope: string }).scope as "machine" | "directory" | "repo";
@@ -387,15 +395,17 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         };
       }
       try {
-        const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId });
+        const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId, peek: true });
+        if (result.messages.length > 0) {
+          await brokerFetch("/ack-messages", { id: myId, ids: result.messages.map((m) => m.id) });
+          for (const m of result.messages) pushedUnacked.delete(m.id);
+        }
         if (result.messages.length === 0) {
           return {
             content: [{ type: "text" as const, text: "No new messages." }],
           };
         }
-        const lines = result.messages.map(
-          (m) => `From ${m.from_id} (${m.sent_at}):\n${m.text}`
-        );
+        const lines = result.messages.map(fmtMessage);
         return {
           content: [
             {
@@ -420,6 +430,26 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
+}
+
+mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
+  const { name, arguments: args } = req.params;
+  const earlier = [...pushedUnacked.values()];   // pushed BEFORE this call (the session may never have seen them)
+  const res = await callTool(name, args);
+  if (name !== "check_messages" && earlier.length > 0 && myId) {
+    try {
+      await brokerFetch("/ack-messages", { id: myId, ids: earlier.map((m) => m.id) });
+      for (const m of earlier) pushedUnacked.delete(m.id);
+      res.content.push({
+        type: "text" as const,
+        text: `\n--- also delivered: ${earlier.length} peer message(s) pushed into this session earlier (repeated so a skipped push cannot lose one) ---\n\n` +
+          earlier.map(fmtMessage).join("\n\n---\n\n"),
+      });
+    } catch {
+      // keep them unacked: the next tool call or check_messages delivers them
+    }
+  }
+  return res;
 });
 
 // --- Push gate (ADAMX 2026-10-25) ---
@@ -451,9 +481,10 @@ async function pollAndPushMessages() {
   if (!myId || !PUSH_ENABLED) return;
 
   try {
-    const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId });
+    const result = await brokerFetch<PollMessagesResponse>("/poll-messages", { id: myId, peek: true });
 
     for (const msg of result.messages) {
+      if (pushedUnacked.has(msg.id)) continue;   // pushed already, waiting for the session's next tool call
       // Look up the sender's info for context
       let fromSummary = "";
       let fromCwd = "";
@@ -486,6 +517,7 @@ async function pollAndPushMessages() {
         },
       });
 
+      pushedUnacked.set(msg.id, msg);
       log(`Pushed message from ${msg.from_id}: ${msg.text.slice(0, 80)}`);
     }
   } catch (e) {

@@ -20,6 +20,7 @@ import type {
   SendMessageRequest,
   PollMessagesRequest,
   PollMessagesResponse,
+  AckMessagesRequest,
   Peer,
   Message,
 } from "./shared/types.ts";
@@ -241,12 +242,27 @@ function handleSendMessage(body: SendMessageRequest): { ok: boolean; error?: str
 function handlePollMessages(body: PollMessagesRequest): PollMessagesResponse {
   const messages = selectUndelivered.all(body.id) as Message[];
 
-  // Mark them as delivered
-  for (const msg of messages) {
-    markDelivered.run(msg.id);
+  // peek = read without marking delivered: the server pushes them and acks only once the session has seen them
+  // (/ack-messages); an old server (no peek) keeps the old behaviour: marked delivered at the poll
+  if (!body.peek) {
+    for (const msg of messages) {
+      markDelivered.run(msg.id);
+    }
   }
 
   return { messages };
+}
+
+const markDeliveredFor = db.prepare(`
+  UPDATE messages SET delivered = 1 WHERE id = ? AND to_id = ?
+`);
+
+function handleAckMessages(body: AckMessagesRequest): { acked: number } {
+  let acked = 0;
+  for (const mid of Array.isArray(body.ids) ? body.ids : []) {
+    if (Number.isInteger(mid)) acked += markDeliveredFor.run(mid, body.id).changes;   // only the caller's own messages
+  }
+  return { acked };
 }
 
 function handleUnregister(body: { id: string }): void {
@@ -296,6 +312,8 @@ Bun.serve({
           return Response.json(handleSendMessage(body as SendMessageRequest));
         case "/poll-messages":
           return Response.json(handlePollMessages(body as PollMessagesRequest));
+        case "/ack-messages":
+          return Response.json(handleAckMessages(body as AckMessagesRequest));
         case "/unregister":
           handleUnregister(body as { id: string });
           return Response.json({ ok: true });
